@@ -270,24 +270,30 @@ pub const AppManManager = struct {
 
         print("📦 Installing {s} via AppMan...\n", .{app_name});
 
-        var child = fs_compat.Child.init(&[_][]const u8{ self.config.appman_path, "-i", app_name }, self.allocator);
-        child.stdin_behavior = .Inherit;
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
+        const result = fs_compat.Child.run(.{
+            .allocator = self.allocator,
+            .argv = &[_][]const u8{ self.config.appman_path, "-i", app_name },
+            .max_output_bytes = 4 * 1024 * 1024,
+        }) catch return AppManError.InstallationFailed;
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
 
-        const term = child.spawnAndWait() catch return AppManError.InstallationFailed;
+        if (result.stdout.len > 0) print("{s}", .{result.stdout});
+        if (result.stderr.len > 0) print("{s}", .{result.stderr});
 
-        switch (term) {
-            .Exited => |code| {
-                if (code == 0) {
-                    print("✅ {s} installed successfully via AppMan\n", .{app_name});
-                } else {
-                    print("❌ Installation failed with exit code: {}\n", .{code});
-                    return AppManError.InstallationFailed;
-                }
-            },
+        // AppMan exits 0 even when it prints that the name is not in its database.
+        const missing = std.mem.indexOf(u8, result.stdout, "does NOT exist") != null or
+            std.mem.indexOf(u8, result.stderr, "does NOT exist") != null;
+        const code: u32 = switch (result.term) {
+            .Exited => |exit_code| exit_code,
             else => return AppManError.InstallationFailed,
+        };
+        if (code != 0 or missing) {
+            print("❌ {s} was not installed via AppMan\n", .{app_name});
+            return AppManError.InstallationFailed;
         }
+
+        print("✅ {s} installed successfully via AppMan\n", .{app_name});
     }
 
     /// Update all installed applications

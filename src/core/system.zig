@@ -17,6 +17,7 @@ pub const PackageSource = enum {
     appimage,
     snap,
     github,
+    npm,
 
     pub fn toString(self: PackageSource) []const u8 {
         return switch (self) {
@@ -25,6 +26,7 @@ pub const PackageSource = enum {
             .appimage => "appimage",
             .snap => "snap",
             .github => "github",
+            .npm => "npm",
         };
     }
 };
@@ -224,6 +226,11 @@ pub fn detectPackageSources(allocator: Allocator) ![]const PackageSource {
 
     // Tagged install.sh entries. The catalog is local; the download happens on install.
     try sources.append(allocator, .github);
+
+    // Global CLI packages. bun, pnpm, and npm install from the same registry.
+    if (commandExists("bun") or commandExists("pnpm") or commandExists("npm")) {
+        try sources.append(allocator, .npm);
+    }
 
     return sources.toOwnedSlice(allocator);
 }

@@ -5,6 +5,7 @@ const ArrayList = std.ArrayList;
 const Allocator = std.mem.Allocator;
 const appimage = @import("appimage.zig");
 const github_release = @import("github_release.zig");
+const npm_pkg = @import("npm_pkg.zig");
 const aur_owner = @import("aur_owner.zig");
 const appman = @import("appman_integration.zig");
 const migration = @import("migration.zig");
@@ -839,6 +840,12 @@ fn selectAndInstall(allocator: Allocator, system_info: SystemInfo, query: []cons
     else
         null;
     if (github_thread == null and hasSource(system_info, .github)) runGitHubJob(&github_job);
+    var npm_job = NpmJob{ .query = query };
+    const npm_thread = if (hasSource(system_info, .npm))
+        std.Thread.spawn(.{}, runNpmJob, .{&npm_job}) catch null
+    else
+        null;
+    if (npm_thread == null and hasSource(system_info, .npm)) runNpmJob(&npm_job);
 
     if (hasSource(system_info, .appimage)) {
         var appman_manager = appman.AppManManager.init(allocator) catch null;
@@ -873,6 +880,7 @@ fn selectAndInstall(allocator: Allocator, system_info: SystemInfo, query: []cons
     if (native_thread) |thread| thread.join() else if (native_argv) |argv| captureCommand(argv, &native_out);
     if (flatpak_thread) |thread| thread.join() else if (want_flatpak) captureCommand(flatpak_argv[0..], &flatpak_out);
     if (github_thread) |thread| thread.join();
+    if (npm_thread) |thread| thread.join();
     defer native_out.deinit();
     defer flatpak_out.deinit();
 
@@ -892,6 +900,7 @@ fn selectAndInstall(allocator: Allocator, system_info: SystemInfo, query: []cons
         }
         appendGitHubHits(allocator, hits, &matches);
     }
+    appendNpmHit(allocator, &npm_job, &matches);
 
     annotateInstallState(allocator, &matches);
     annotateAurOwners(allocator, &matches);
@@ -903,10 +912,11 @@ fn selectAndInstall(allocator: Allocator, system_info: SystemInfo, query: []cons
 
     // Flatpak, then AppImage, then native. Native stays in yay's order, so the
     // closest match is last and prints as 1, the same way yay numbers a menu.
-    // GitHub is first here so it prints at the high end, as a last-effort fallback.
+    // GitHub and npm are first here so they print at the high end. Native stays
+    // last and prints as 1. npm is the furthest fallback: it needs a JS runtime.
     var ordered = ArrayList(packages.PackageMatch){ .items = &.{}, .capacity = 0 };
     defer ordered.deinit(allocator);
-    const source_order = [_]PackageSource{ .github, .flatpak, .appimage, .native, .snap };
+    const source_order = [_]PackageSource{ .npm, .github, .flatpak, .appimage, .native, .snap };
     for (source_order) |source| {
         for (matches.items) |pkg| {
             if (pkg.source == source) ordered.append(allocator, pkg) catch {};
@@ -1000,6 +1010,11 @@ fn installMatch(allocator: Allocator, system_info: SystemInfo, pkg: packages.Pac
                 print("❌ GitHub release install failed for {s}: {}\n", .{ selected.repo, err });
             };
         },
+        .npm => {
+            npm_pkg.install(allocator, pkg.name) catch |err| {
+                print("❌ npm install failed for {s}: {}\n", .{ pkg.name, err });
+            };
+        },
     }
 }
 
@@ -1041,6 +1056,7 @@ fn annotateInstallState(allocator: Allocator, matches: *ArrayList(packages.Packa
             .appimage => if (appImageInstalled(pkg.name)) allocator.dupe(u8, " (Installed)") catch null else null,
             .snap => null,
             .github => githubInstalledNote(allocator, pkg.name, rowVersion(pkg.id)),
+            .npm => npmInstalledNote(allocator, pkg.name, rowVersion(pkg.id)),
         };
         const suffix = note orelse continue;
         defer allocator.free(suffix);
@@ -1341,6 +1357,41 @@ fn runGitHubJob(job: *GitHubJob) void {
     job.hits = github_release.search(std.heap.page_allocator, job.query) catch null;
 }
 
+const NpmJob = struct {
+    query: []const u8,
+    hit: ?npm_pkg.Hit = null,
+};
+
+fn runNpmJob(job: *NpmJob) void {
+    job.hit = npm_pkg.lookup(std.heap.page_allocator, job.query);
+}
+
+fn appendNpmHit(allocator: Allocator, job: *NpmJob, matches: *ArrayList(packages.PackageMatch)) void {
+    if (job.hit) |*hit| {
+        defer hit.deinit();
+        const id = hit.menuId(allocator) catch return;
+        const description = hit.menuDescription(allocator) catch {
+            allocator.free(id);
+            return;
+        };
+        const name = allocator.dupe(u8, hit.name) catch {
+            allocator.free(id);
+            allocator.free(description);
+            return;
+        };
+        matches.append(allocator, .{
+            .name = name,
+            .source = .npm,
+            .id = id,
+            .description = description,
+        }) catch {
+            allocator.free(name);
+            allocator.free(id);
+            allocator.free(description);
+        };
+    }
+}
+
 fn appendGitHubHits(allocator: Allocator, hits: []github_release.Hit, matches: *ArrayList(packages.PackageMatch)) void {
     for (hits) |hit| {
         const id = if (hit.changed_from) |previous|
@@ -1414,6 +1465,15 @@ fn githubInstalledNote(allocator: Allocator, name: []const u8, offered: []const 
     return std.fmt.allocPrint(allocator, " (Installed: {s})", .{installed}) catch null;
 }
 
+fn npmInstalledNote(allocator: Allocator, name: []const u8, offered: []const u8) ?[]const u8 {
+    const installed = npm_pkg.installedVersion(allocator, name) orelse return null;
+    defer allocator.free(installed);
+    if (offered.len > 0 and std.mem.eql(u8, offered, installed)) {
+        return allocator.dupe(u8, " (Installed)") catch null;
+    }
+    return std.fmt.allocPrint(allocator, " (Installed: {s})", .{installed}) catch null;
+}
+
 fn installFromAlternateSources(allocator: Allocator, system_info: SystemInfo, package_name: []const u8) bool {
     if (hasSource(system_info, .appimage)) {
         print("🔄 Trying AppImage via AppMan...\n", .{});
@@ -1436,6 +1496,18 @@ fn installFromAlternateSources(allocator: Allocator, system_info: SystemInfo, pa
                 print("✅ Installed via Flatpak\n", .{});
                 return true;
             }
+        }
+    }
+
+    if (hasSource(system_info, .npm)) {
+        if (npm_pkg.lookup(allocator, package_name)) |found| {
+            var hit = found;
+            defer hit.deinit();
+            print("🔄 Trying npm ({s})...\n", .{hit.name});
+            if (npm_pkg.install(allocator, hit.name)) {
+                print("✅ Installed via npm\n", .{});
+                return true;
+            } else |_| {}
         }
     }
 
@@ -1483,6 +1555,21 @@ fn searchAllSources(allocator: Allocator, system_info: SystemInfo, query: []cons
                     print("  github/{s}/{s} {s}\n", .{ hit.owner, hit.name, hit.tag });
                 }
                 if (hit.description.len > 0) print("    {s}\n", .{hit.description});
+            }
+        }
+    }
+    if (hasSource(system_info, .npm)) {
+        if (npm_pkg.lookup(allocator, query)) |found| {
+            var hit = found;
+            defer hit.deinit();
+            const id = hit.menuId(allocator) catch null;
+            const description = hit.menuDescription(allocator) catch null;
+            defer if (id) |line| allocator.free(line);
+            defer if (description) |line| allocator.free(line);
+            print("\n📦 npm:\n", .{});
+            print("  {s}\n", .{id orelse hit.name});
+            if (description) |line| {
+                if (line.len > 0) print("    {s}\n", .{line});
             }
         }
     }
@@ -2005,32 +2092,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
             };
             defer allocator.free(cmd_parts);
 
-            print("🚀 Running: ", .{});
-            for (cmd_parts, 0..) |part, i| {
-                if (i > 0) print(" ", .{});
-                print("{s}", .{part});
-            }
-            print("\n", .{});
-
-            var child = fs_compat.Child.init(cmd_parts, allocator);
-            const term = child.spawnAndWait() catch |err| {
-                print("❌ Failed to execute command: {}\n", .{err});
-                if (package_args.len > 0) _ = installFromAlternateSources(allocator, system_info, package_args[0]);
+            if (runReportedCommand(allocator, cmd_parts)) {
+                print("✅ Command completed successfully\n", .{});
                 return;
-            };
+            }
 
-            switch (term) {
-                .Exited => |code| {
-                    if (code == 0) {
-                        print("✅ Command completed successfully\n", .{});
-                    } else {
-                        print("❌ Command failed with exit code: {}\n", .{code});
-                        if (package_args.len > 0) _ = installFromAlternateSources(allocator, system_info, package_args[0]);
-                    }
-                },
-                else => {
-                    print("❌ Command terminated unexpectedly\n", .{});
-                },
+            // A 404 on a package apt already resolved is a stale index, not a
+            // missing name. Refresh once and retry before any other source.
+            if (system_info.package_manager == .apt and runReportedCommand(allocator, &.{ "sudo", "apt", "update" })) {
+                if (runReportedCommand(allocator, cmd_parts)) {
+                    print("✅ Command completed successfully\n", .{});
+                    return;
+                }
+            }
+
+            if (package_args.len > 0 and !installFromAlternateSources(allocator, system_info, package_args[0])) {
+                print("❌ {s} is not installed\n", .{package_args[0]});
             }
             return;
         }
@@ -2177,12 +2254,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 };
             }
         }
+        npm_pkg.listInstalled(allocator);
         return;
     }
 
     // `here update` is the universal entry point: refresh the native package
-    // manager AND every other source `here` manages (Flatpak, AppImage/AppMan),
-    // so apps like a Flatpak-installed Bitwig Studio actually get updated.
+    // manager AND every other source `here` manages (Flatpak, AppImage/AppMan,
+    // and global npm CLIs recorded by `here`), so apps like a Flatpak-installed
+    // Bitwig Studio actually get updated.
     if (command == .update) {
         if (system_info.package_manager != .unknown) {
             // apt upgrade uses the on-disk index. Refresh it first, or `here update`
@@ -2205,6 +2284,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         runFlatpakUpdate(allocator, system_info);
         runAppImageUpdate(allocator, system_info);
+        if (hasSource(system_info, .npm)) npm_pkg.updateInstalled(allocator);
         return;
     }
 
